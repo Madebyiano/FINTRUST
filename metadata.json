@@ -1,0 +1,7 @@
+{
+  "name": "Leramot Lenders - M-PESA Integrated Fintech",
+  "description": "A high-performance lending platform with real M-PESA Daraja API integration for instant fee payments and automated onboarding.",
+  "requestFramePermissions": [
+    "geolocation"
+  ]
+}
