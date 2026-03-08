@@ -3,16 +3,13 @@ import { createServer as createViteServer } from 'vite';
 import axios from 'axios';
 import cors from 'cors';
 import bodyParser from 'body-parser';
+import db from './database';
 
 const app = express();
 const PORT = 3000;
 
 app.use(cors());
 app.use(bodyParser.json());
-
-// In-memory store for payment status tracking
-// In a real app, use a database
-const paymentStore: Record<string, { status: 'pending' | 'success' | 'failed', amount: number }> = {};
 
 // M-PESA Daraja API Helper Functions
 async function getMpesaAccessToken() {
@@ -41,17 +38,51 @@ async function getMpesaAccessToken() {
 }
 
 // API Routes
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+app.post('/api/applications', (req, res) => {
+  const appData = req.body;
+  const id = Math.random().toString(36).substr(2, 9);
+  
+  try {
+    const stmt = db.prepare(`
+      INSERT INTO applications (id, amount, fundingSource, firstName, lastName, birthday, email, phoneNumber, idNumber)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    
+    stmt.run(
+      id,
+      appData.amount,
+      appData.fundingSource,
+      appData.firstName,
+      appData.lastName,
+      appData.birthday,
+      appData.email,
+      appData.phoneNumber,
+      appData.idNumber
+    );
+    
+    res.status(201).json({ message: 'Application received', id });
+  } catch (error) {
+    console.error('Database error:', error);
+    res.status(500).json({ error: 'Failed to save application' });
+  }
+});
+
 app.post('/api/mpesa/stkpush', async (req, res) => {
-  const { phoneNumber, amount, accountReference } = req.body;
+  const { phoneNumber, amount, accountReference, applicationData } = req.body;
   
   // Format phone number to 254XXXXXXXXX
   let formattedPhone = phoneNumber.replace(/\D/g, '');
   if (formattedPhone.startsWith('0')) formattedPhone = '254' + formattedPhone.substring(1);
   if (formattedPhone.startsWith('7') || formattedPhone.startsWith('1')) formattedPhone = '254' + formattedPhone;
+  if (formattedPhone.startsWith('+')) formattedPhone = formattedPhone.substring(1);
   
   const accessToken = await getMpesaAccessToken();
   if (!accessToken) {
-    return res.status(500).json({ error: 'Failed to authenticate with M-PESA' });
+    return res.status(500).json({ error: 'Failed to authenticate with M-PESA. Check your credentials.' });
   }
 
   const timestamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
@@ -83,7 +114,35 @@ app.post('/api/mpesa/stkpush', async (req, res) => {
     });
 
     const checkoutRequestID = response.data.CheckoutRequestID;
-    paymentStore[checkoutRequestID] = { status: 'pending', amount };
+    
+    // Save application and payment to DB
+    const applicationId = Math.random().toString(36).substr(2, 9);
+    
+    db.transaction(() => {
+      // Save application
+      const appStmt = db.prepare(`
+        INSERT INTO applications (id, amount, fundingSource, firstName, lastName, birthday, email, phoneNumber, idNumber)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      appStmt.run(
+        applicationId,
+        applicationData.amount,
+        applicationData.fundingSource,
+        applicationData.firstName,
+        applicationData.lastName,
+        applicationData.birthday,
+        applicationData.email,
+        applicationData.phoneNumber,
+        applicationData.idNumber
+      );
+
+      // Save payment
+      const payStmt = db.prepare(`
+        INSERT INTO payments (checkoutRequestID, applicationId, amount, status)
+        VALUES (?, ?, ?, ?)
+      `);
+      payStmt.run(checkoutRequestID, applicationId, amount, 'pending');
+    })();
 
     res.json({ 
       message: 'STK Push initiated', 
@@ -103,16 +162,22 @@ app.post('/api/mpesa/callback', (req, res) => {
   const checkoutRequestID = stkCallback.CheckoutRequestID;
   const resultCode = stkCallback.ResultCode;
 
-  if (resultCode === 0) {
-    console.log(`Payment successful for ${checkoutRequestID}`);
-    if (paymentStore[checkoutRequestID]) {
-      paymentStore[checkoutRequestID].status = 'success';
-    }
-  } else {
-    console.log(`Payment failed for ${checkoutRequestID}: ${stkCallback.ResultDesc}`);
-    if (paymentStore[checkoutRequestID]) {
-      paymentStore[checkoutRequestID].status = 'failed';
-    }
+  const status = resultCode === 0 ? 'success' : 'failed';
+  const mpesaReceiptNumber = resultCode === 0 
+    ? stkCallback.CallbackMetadata?.Item.find((i: any) => i.Name === 'MpesaReceiptNumber')?.Value 
+    : null;
+
+  try {
+    const stmt = db.prepare(`
+      UPDATE payments 
+      SET status = ?, mpesaReceiptNumber = ?, updatedAt = CURRENT_TIMESTAMP 
+      WHERE checkoutRequestID = ?
+    `);
+    stmt.run(status, mpesaReceiptNumber, checkoutRequestID);
+    
+    console.log(`Payment ${status} for ${checkoutRequestID}`);
+  } catch (error) {
+    console.error('Callback database error:', error);
   }
 
   res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
@@ -121,13 +186,19 @@ app.post('/api/mpesa/callback', (req, res) => {
 // Status polling endpoint
 app.get('/api/mpesa/status/:checkoutRequestID', (req, res) => {
   const { checkoutRequestID } = req.params;
-  const payment = paymentStore[checkoutRequestID];
   
-  if (!payment) {
-    return res.status(404).json({ error: 'Transaction not found' });
-  }
+  try {
+    const payment = db.prepare('SELECT * FROM payments WHERE checkoutRequestID = ?').get(checkoutRequestID) as any;
+    
+    if (!payment) {
+      return res.status(404).json({ error: 'Transaction not found' });
+    }
 
-  res.json(payment);
+    res.json(payment);
+  } catch (error) {
+    console.error('Status polling database error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
 // Vite middleware for development

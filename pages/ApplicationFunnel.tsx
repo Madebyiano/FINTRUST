@@ -190,7 +190,8 @@ const ApplicationFunnel: React.FC = () => {
         body: JSON.stringify({
           phoneNumber: formData.phoneNumber,
           amount: initialFee,
-          accountReference: `LERAMOT-${formData.idNumber}`
+          accountReference: `LERAMOT-${formData.idNumber}`,
+          applicationData: formData
         })
       });
 
