@@ -6,7 +6,7 @@ import bodyParser from 'body-parser';
 import db from './database';
 
 const app = express();
-const PORT = 3000;
+const PORT = 5000;
 
 app.use(cors());
 app.use(bodyParser.json());
